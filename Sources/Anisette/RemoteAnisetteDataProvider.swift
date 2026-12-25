@@ -104,7 +104,10 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
         deviceID: String? = nil,
         localUserID: String? = nil
     ) async throws -> AnisetteDataResponse {
-        let cleanIdentifier = identifier.map { String(format: "%02x", $0) }.joined()
+        // anisette-v3 servers Base64-decode the identifier and use the first
+        // 16 bytes as the ADI identity; sending hex makes them provision for
+        // garbage bytes, and Apple then rejects the CPIM with HTTP 401.
+        let cleanIdentifier = Data(identifier).base64EncodedString()
         let baseURL = serverURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
 
         // 1. If adiPb is present, attempt v3 /v3/get_headers
@@ -190,7 +193,10 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
         let webSocketTask = URLSession.shared.webSocketTask(with: webSocketURL)
         webSocketTask.resume()
 
-        let cleanIdentifier = identifier.map { String(format: "%02x", $0) }.joined()
+        // anisette-v3 servers Base64-decode the identifier and use the first
+        // 16 bytes as the ADI identity; sending hex makes them provision for
+        // garbage bytes, and Apple then rejects the CPIM with HTTP 401.
+        let cleanIdentifier = Data(identifier).base64EncodedString()
 
         do {
             while true {
