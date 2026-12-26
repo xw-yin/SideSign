@@ -119,7 +119,10 @@ public func sanitizeHeadersForLogging(_ headers: [String: String]) -> [String: S
         "set-cookie"
     ]
     for (key, val) in headers {
-        if sensitiveKeys.contains(key.lowercased()) {
+        if ["x-apple-i-srl-no", "x-apple-i-md", "x-apple-i-md-m", "x-apple-i-md-lu",
+            "x-mme-device-id", "security-code"].contains(key.lowercased()) {
+            sanitized[key] = "[redacted]"
+        } else if sensitiveKeys.contains(key.lowercased()) {
             let suffix = val.count > 4 ? val.suffix(4) : val[...]
             sanitized[key] = "••••••••\(suffix)"
         }

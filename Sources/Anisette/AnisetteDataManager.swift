@@ -449,6 +449,7 @@ public final class AnisetteDataManager: @unchecked Sendable {
                cache.serverURL == serverURL,
                cache.identifier == identifier,
                let blob = existingAdiBlob, cache.data.remoteSession?.blob == blob,
+               headers?.serialNumber == cache.data.serialNumber,
                headers?.clientInfo == cache.data.clientInfo, headers?.userAgent == cache.data.userAgent,
                Date().timeIntervalSince(cache.timestamp) < Constants.Anisette.remoteCacheDuration 
             {

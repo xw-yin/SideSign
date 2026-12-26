@@ -25,7 +25,6 @@ public extension DeveloperPortal {
     {
         let sanitizedAppleID = unsanitizedAppleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         debugLog("[SideSign] Starting authenticate...")
-        verboseLog("[SideSign] Authenticating Apple ID: \(sanitizedAppleID)")
 
         var currentAnisetteData = anisetteData
         var clientDictionary: [String: any Sendable] = [
@@ -363,6 +362,8 @@ public extension DeveloperPortal {
         let headers: [String: String] = [
             "Content-Type": "text/x-xml-plist",
             "X-MMe-Client-Info": anisetteData.clientInfo,
+            // GrandSlam expects the provisioning serial at the HTTP layer too.
+            "X-Apple-I-SRL-NO": anisetteData.serialNumber,
             "Accept": "*/*",
             "User-Agent": userAgent,
             "Connection": "close"
