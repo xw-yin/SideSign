@@ -235,6 +235,20 @@ public enum AnisetteError: LocalizedError, Sendable {
     }
 }
 
+public enum RemoteLoginFailure: LocalizedError {
+    case apple(stage: String, status: Int)
+    case storage
+    case rejectedState
+
+    public var errorDescription: String? {
+        switch self {
+        case .apple(let stage, let status): return "Apple \(stage) HTTP \(status)"
+        case .storage: return "Unable to save Anisette state in Keychain."
+        case .rejectedState: return "Anisette state rejected after provisioning (-45061)."
+        }
+    }
+}
+
 public final class AnisetteDataManager: @unchecked Sendable {
     public static let shared = AnisetteDataManager()
 
@@ -251,10 +265,14 @@ public final class AnisetteDataManager: @unchecked Sendable {
         let serverURL: URL
         let identifier: UUID
         let data: AnisetteData
-        let newAdiBlob: Data?
         let timestamp: Date
     }
-    private var remoteCache: RemoteAnisetteCacheEntry?
+    private let cacheLock = NSLock()
+    private var cachedEntry: RemoteAnisetteCacheEntry?
+    private var remoteCache: RemoteAnisetteCacheEntry? {
+        get { cacheLock.withLock { cachedEntry } }
+        set { cacheLock.withLock { cachedEntry = newValue } }
+    }
     
     public func clearCache() {
         remoteCache = nil
@@ -419,6 +437,7 @@ public final class AnisetteDataManager: @unchecked Sendable {
         identifier: UUID,
         existingAdiBlob: Data? = nil,
         headers: AnisetteRequestHeaders? = nil,
+        persist: (@Sendable (Data) throws -> Void)? = nil,
         onError: (@Sendable (Error) async throws -> Bool)? = nil
     ) async throws -> (data: AnisetteData, newAdiBlob: Data?) {
         guard let resolvedMode = mode ?? self.activeMode else {
@@ -429,10 +448,12 @@ public final class AnisetteDataManager: @unchecked Sendable {
             if let cache = remoteCache,
                cache.serverURL == serverURL,
                cache.identifier == identifier,
+               let blob = existingAdiBlob, cache.data.remoteSession?.blob == blob,
+               headers?.clientInfo == cache.data.clientInfo, headers?.userAgent == cache.data.userAgent,
                Date().timeIntervalSince(cache.timestamp) < Constants.Anisette.remoteCacheDuration 
             {
                 debugLog("[AnisetteDataManager] Reusing cached remote Anisette data for \(serverURL.absoluteString) (age: \(String(format: "%.1fs", Date().timeIntervalSince(cache.timestamp))))")
-                return (cache.data, cache.newAdiBlob)
+                return (cache.data, nil)
             }
         }
 
@@ -454,48 +475,39 @@ public final class AnisetteDataManager: @unchecked Sendable {
             $0.userAgent = userAgent
         }
 
-        let client = try await getClient(for: resolvedMode, clientInfo: clientInfo, userAgent: userAgent)
+        let remote: RemoteAnisetteDataProvider?
+        if case .remote(let server) = resolvedMode {
+            remote = RemoteAnisetteDataProvider(serverURL: server, persist: persist)
+        } else { remote = nil }
+        let client = try await getClient(for: resolvedMode, clientInfo: clientInfo, userAgent: userAgent, remote: remote)
+        defer { remote?.closeProvisioning() }
 
         do {
+            if let remote, existingAdiBlob?.isEmpty != false {
+                var uuid = identifier.uuid
+                try await remote.prepare(identifier: withUnsafeBytes(of: &uuid) { Array($0) })
+            }
             let (rawHeaders, newBlob) = try await client.getAnisetteData(
                 identifier: identifier,
                 storage: .memory(existingBlob: existingAdiBlob),
                 headers: effectiveHeaders
             )
-
-            let anisetteData = try Self.validateAndCreateAnisetteData(from: rawHeaders)
-
-            if case .remote(let serverURL) = resolvedMode {
-                remoteCache = RemoteAnisetteCacheEntry(
-                    serverURL: serverURL,
-                    identifier: identifier,
-                    data: anisetteData,
-                    newAdiBlob: newBlob,
-                    timestamp: Date()
-                )
+            var data = try Self.validateAndCreateAnisetteData(from: rawHeaders)
+            if let remote {
+                guard let blob = newBlob ?? existingAdiBlob, !blob.isEmpty else {
+                    throw AnisetteError.invalidAnisetteData
+                }
+                if let routing = remote.routingInfo { data.routingInfo = routing }
+                data.remoteSession = .init(server: remote.serverURL, identifier: identifier, blob: blob)
+                remoteCache = RemoteAnisetteCacheEntry(serverURL: remote.serverURL, identifier: identifier,
+                                                      data: data, timestamp: Date())
             }
-
-            return (anisetteData, newBlob)
-        } catch let err as AnisetteError where self.isStateDesynced(err) {
-            debugLog("[AnisetteDataManager] Server indicated state is de-synchronized / not provisioned (-45061). Reprovisioning...")
-            let (rawHeaders, newBlob) = try await client.getAnisetteData(
-                identifier: identifier,
-                storage: .memory(existingBlob: nil),
-                headers: effectiveHeaders
-            )
-            let anisetteData = try Self.validateAndCreateAnisetteData(from: rawHeaders)
-
-            if case .remote(let serverURL) = resolvedMode {
-                remoteCache = RemoteAnisetteCacheEntry(
-                    serverURL: serverURL,
-                    identifier: identifier,
-                    data: anisetteData,
-                    newAdiBlob: newBlob,
-                    timestamp: Date()
-                )
-            }
-
-            return (anisetteData, newBlob)
+            return (data, newBlob)
+        } catch AnisetteKit.AnisetteError.httpError(let status, let message) where remote != nil {
+            // The pinned kit supplies the endpoint name only in its HTTP error message.
+            let stage = message.hasPrefix("Apple SPIM ") ? "SPIM" :
+                (message.hasPrefix("Apple PTM/TK ") ? "PTM/TK" : "lookup")
+            throw RemoteLoginFailure.apple(stage: stage, status: status)
         } catch {
             if case .remote(let serverURL) = resolvedMode, remoteCache?.serverURL == serverURL {
                 remoteCache = nil
@@ -510,53 +522,32 @@ public final class AnisetteDataManager: @unchecked Sendable {
         }
     }
 
-    private func isStateDesynced(_ error: AnisetteError) -> Bool {
-        switch error {
-        case .incorrectlyProvisioned:
-            return true
-        case .badServerResponse(_, let payload):
-            return payload.contains("-45061")
-        default:
-            return false
-        }
-    }
-
     public func resync(
         sim: String,
         currentData: AnisetteData,
         existingAdiBlob: Data? = nil
     ) async throws -> AnisetteData {
-        guard let resolvedMode = self.activeMode else {
-            throw AnisetteError.modeNotConfigured
+        guard let session = currentData.remoteSession,
+              UUID(uuidString: currentData.deviceID) == session.identifier,
+              existingAdiBlob == nil || existingAdiBlob == session.blob else {
+            throw AnisetteError.invalidAnisetteData
         }
-
-        switch resolvedMode {
-        case .remote(let serverURL):
-            let provider = RemoteAnisetteDataProvider(serverURL: serverURL)
-            let resolvedUUID = remoteCache?.identifier ?? UUID(uuidString: currentData.deviceID) ?? UUID()
-            var uuidVal = resolvedUUID.uuid
-            let identifierBytes = withUnsafeBytes(of: &uuidVal) { Array($0) }
-            let adiBlob = existingAdiBlob ?? remoteCache?.newAdiBlob ?? Data()
-
-            let rawResponse = try await provider.getAnisetteHeaders(
-                libDir: "",
-                provisioningDir: provisioningDir.path,
-                identifier: identifierBytes,
-                adiPb: [UInt8](adiBlob),
-                sim: sim,
-                deviceID: currentData.deviceID,
-                localUserID: currentData.localUserID
-            )
-            var resynced = currentData
-            resynced.oneTimePassword = rawResponse.oneTimePassword
-            resynced.machineID = rawResponse.machineID
-            return resynced
-        default:
-            throw AnisetteError.badServerResponse(statusCode: -1, payload: "Anisette resync only supported for remote mode")
-        }
+        var uuid = session.identifier.uuid
+        let provider = RemoteAnisetteDataProvider(serverURL: session.server)
+        let response = try await provider.getAnisetteHeaders(
+            libDir: "", provisioningDir: provisioningDir.path,
+            identifier: withUnsafeBytes(of: &uuid) { Array($0) }, adiPb: Array(session.blob),
+            sim: sim, deviceID: currentData.deviceID, localUserID: currentData.localUserID
+        )
+        var refreshed = currentData
+        refreshed.oneTimePassword = response.oneTimePassword
+        refreshed.machineID = response.machineID
+        if let routing = provider.routingInfo { refreshed.routingInfo = routing }
+        clearCache()
+        return refreshed
     }
 
-    private func getClient(for mode: AnisetteMode, clientInfo: String, userAgent: String = Constants.Anisette.defaultUserAgent) async throws -> AnisetteClient {
+    private func getClient(for mode: AnisetteMode, clientInfo: String, userAgent: String, remote: RemoteAnisetteDataProvider?) async throws -> AnisetteClient {
         switch mode {
         case .remote(let server):
             try FileManager.default.createDirectory(at: provisioningDir, withIntermediateDirectories: true)
@@ -566,7 +557,7 @@ public final class AnisetteDataManager: @unchecked Sendable {
                 userAgent: userAgent,
                 lookupURL: Constants.Anisette.URLs.grandSlamLookup,
                 requiredLibraries: Constants.Anisette.Libraries.requiredNames,
-                provider: RemoteAnisetteDataProvider(serverURL: server)
+                provider: remote ?? RemoteAnisetteDataProvider(serverURL: server)
             )
 
         case .localODA(let libDir, let prov):

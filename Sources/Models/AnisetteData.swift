@@ -22,6 +22,18 @@ public struct AnisetteData: Sendable, Codable, Equatable, Hashable {
     public var locale: String
     public var timeZone: String
 
+    // Session-only. Never serialize provisioning material into account data.
+    struct RemoteSession: Sendable, Hashable {
+        let server: URL
+        let identifier: UUID
+        let blob: Data
+    }
+    var remoteSession: RemoteSession?
+    private enum CodingKeys: String, CodingKey {
+        case machineID, oneTimePassword, localUserID, routingInfo, deviceID, serialNumber
+        case clientInfo, userAgent, clientTime, locale, timeZone
+    }
+
     public var deviceUniqueIdentifier: String {
         get { deviceID }
         set { deviceID = newValue }

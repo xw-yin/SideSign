@@ -16,6 +16,11 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
 
     private final class ProvisioningSessionManager: @unchecked Sendable {
         private let lock = NSLock()
+        private var routing: String?
+        var routingInfo: String? {
+            get { lock.withLock { routing } }
+            set { lock.withLock { routing = newValue } }
+        }
         private var counter: UInt32 = 0
         private var activeSessions: [UInt32: URLSessionWebSocketTask] = [:]
 
@@ -34,6 +39,10 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
             }
         }
 
+        var isPrepared: Bool { lock.withLock { activeSessions[0] != nil } }
+        func prepare(_ socket: URLSessionWebSocketTask) { lock.withLock { activeSessions[0] = socket } }
+        func takePrepared() -> URLSessionWebSocketTask? { retrieve(for: 0) }
+
         func cancelAll() {
             lock.withLock {
                 for task in activeSessions.values {
@@ -44,9 +53,15 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
         }
     }
 
-    private static let sessionManager = ProvisioningSessionManager()
+    private let sessionManager = ProvisioningSessionManager()
 
-    public init(serverURL: URL) {
+    // AnisetteKit's response type only exposes OTP and machine ID.
+    var routingInfo: String? { sessionManager.routingInfo }
+
+    private let persist: (@Sendable (Data) throws -> Void)?
+
+    public init(serverURL: URL, persist: (@Sendable (Data) throws -> Void)? = nil) {
+        self.persist = persist
         self.serverURL = serverURL
     }
 
@@ -110,69 +125,42 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
         let cleanIdentifier = Data(identifier).base64EncodedString()
         let baseURL = serverURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
 
-        // 1. If adiPb is present, attempt v3 /v3/get_headers
-        if !adiPb.isEmpty {
-            if let v3HeadersURL = URL(string: "\(baseURL)/\(Constants.URLs.v3GetHeaders)") {
-                var postReq = URLRequest(url: v3HeadersURL)
-                postReq.timeoutInterval = Constants.Anisette.remoteRequestTimeout
-                postReq.httpMethod = "POST"
-                postReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                postReq.cachePolicy = .reloadIgnoringLocalCacheData
-
-                var payload: [String: String] = [
-                    "identifier": cleanIdentifier,
-                    "adi_pb": Data(adiPb).base64EncodedString()
-                ]
-                if let sim = sim {
-                    payload["sim"] = sim
-                    if let dev = deviceID { payload["device_id"] = dev }
-                    if let lu = localUserID { payload["md_lu"] = lu }
-                }
-                postReq.httpBody = try JSONSerialization.data(withJSONObject: payload)
-
-                if let (data, response) = try? await URLSession.shared.data(for: postReq),
-                   let httpResp = response as? HTTPURLResponse {
-                    if let json = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
-                        if let result = json["result"], result == "GetHeadersError" {
-                            let msg = json["message"] ?? "GetHeadersError"
-                            if msg.contains("-45061") {
-                                throw AnisetteError.incorrectlyProvisioned(payload: msg)
-                            }
-                            throw AnisetteError.badServerResponse(statusCode: httpResp.statusCode, payload: msg)
-                        }
-                        if httpResp.isSuccess {
-                            return try AnisetteDataResponse(from: json)
-                        }
-                    } else if let str = String(data: data, encoding: .utf8), str.contains("-45061") {
-                        throw AnisetteError.incorrectlyProvisioned(payload: str)
-                    }
-                }
-            }
-        }
-
-        // 2. Fallback to legacy v1 root GET
-        var request = URLRequest(url: serverURL)
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.timeoutInterval = Constants.Anisette.remoteRequestTimeout
-
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let httpResp = response as? HTTPURLResponse, httpResp.isSuccess else {
-            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-            let payload = String(data: data, encoding: .utf8) ?? ""
-            throw AnisetteError.badServerResponse(statusCode: status, payload: payload)
-        }
-
-        let rawPayload = String(data: data, encoding: .utf8) ?? ""
-        if rawPayload.contains("-45061") {
-            throw AnisetteError.incorrectlyProvisioned(payload: rawPayload)
-        }
-
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: String] else {
+        guard !adiPb.isEmpty, let url = URL(string: "\(baseURL)/\(Constants.URLs.v3GetHeaders)") else {
             throw AnisetteError.invalidAnisetteData
         }
-
-        return try AnisetteDataResponse(from: json)
+        var request = URLRequest(url: url)
+        request.timeoutInterval = Constants.Anisette.remoteRequestTimeout
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        var payload = ["identifier": cleanIdentifier, "adi_pb": Data(adiPb).base64EncodedString()]
+        if let sim {
+            guard !sim.isEmpty, let deviceID, let localUserID else { throw AnisetteError.invalidAnisetteData }
+            payload["sim"] = sim
+            payload["device_id"] = deviceID
+            payload["md_lu"] = localUserID
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.isSuccess else {
+            throw AnisetteError.badServerResponse(statusCode: (response as? HTTPURLResponse)?.statusCode ?? -1,
+                                                  payload: "v3/get_headers")
+        }
+        let json = try JSONDecoder().decode([String: String].self, from: data)
+        if json["result"] == "GetHeadersError" {
+            if json["message"]?.contains("-45061") == true {
+                throw AnisetteError.incorrectlyProvisioned(payload: "-45061")
+            }
+            throw AnisetteError.badServerResponse(statusCode: http.statusCode, payload: "GetHeadersError")
+        }
+        let responseData = try AnisetteDataResponse(from: json)
+        if let routing = json["X-Apple-I-MD-RINFO"], UInt64(routing) != nil {
+            sessionManager.routingInfo = routing
+        }
+        return responseData
     }
+
+    func closeProvisioning() { sessionManager.cancelAll() }
 
     public func startProvision(
         libDir: String,
@@ -180,6 +168,24 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
         identifier: [UInt8],
         spim: [UInt8]
     ) async throws -> (cpim: Data, session: UInt32) {
+        if !sessionManager.isPrepared { try await prepare(identifier: identifier) }
+        guard let webSocketTask = sessionManager.takePrepared() else { throw CancellationError() }
+        do {
+            try await sendWebSocketJSON(["spim": Data(spim).base64EncodedString()], to: webSocketTask)
+            let json = try await receiveWebSocketJSON(from: webSocketTask)
+            guard json["result"] as? String == "GiveEndProvisioningData",
+                  let value = json["cpim"] as? String, let cpim = Data(base64Encoded: value), !cpim.isEmpty else {
+                throw AnisetteError.invalidAnisetteData
+            }
+            return (cpim, sessionManager.store(webSocketTask))
+        } catch {
+            webSocketTask.cancel(with: .goingAway, reason: nil)
+            throw error
+        }
+    }
+
+    // Confirm the v3 peer is ready before AnisetteKit starts Apple provisioning.
+    func prepare(identifier: [UInt8]) async throws {
         let baseURL = serverURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let httpURL = URL(string: "\(baseURL)/\(Constants.URLs.v3ProvisioningSession)"),
               var webSocketComponents = URLComponents(url: httpURL, resolvingAgainstBaseURL: true) else {
@@ -193,41 +199,17 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
         let webSocketTask = URLSession.shared.webSocketTask(with: webSocketURL)
         webSocketTask.resume()
 
-        // anisette-v3 servers Base64-decode the identifier and use the first
-        // 16 bytes as the ADI identity; sending hex makes them provision for
-        // garbage bytes, and Apple then rejects the CPIM with HTTP 401.
-        let cleanIdentifier = Data(identifier).base64EncodedString()
-
         do {
-            while true {
-                let json = try await receiveWebSocketJSON(from: webSocketTask)
-                guard let result = json["result"] as? String else {
-                    throw AnisetteError.badServerResponse(statusCode: -1, payload: "Missing result in WebSocket response")
-                }
-
-                switch result {
-                case "GiveIdentifier":
-                    try await sendWebSocketJSON(["identifier": cleanIdentifier], to: webSocketTask)
-
-                case "GiveStartProvisioningData":
-                    let spimBase64 = Data(spim).base64EncodedString()
-                    try await sendWebSocketJSON(["spim": spimBase64], to: webSocketTask)
-
-                case "GiveEndProvisioningData":
-                    guard let cpimBase64 = json["cpim"] as? String,
-                          let cpimData = Data(base64Encoded: cpimBase64) else {
-                        throw AnisetteError.badServerResponse(statusCode: -1, payload: "Missing or invalid cpim in GiveEndProvisioningData")
-                    }
-                    let sessionKey = Self.sessionManager.store(webSocketTask)
-                    return (cpimData, sessionKey)
-
-                default:
-                    let msg = json["message"] as? String ?? result
-                    throw AnisetteError.badServerResponse(statusCode: -1, payload: "Unexpected remote provisioning step: \(msg)")
-                }
+            let hello = try await receiveWebSocketJSON(from: webSocketTask)
+            guard hello["result"] as? String == "GiveIdentifier" else { throw AnisetteError.invalidAnisetteData }
+            try await sendWebSocketJSON(["identifier": Data(identifier).base64EncodedString()], to: webSocketTask)
+            let ready = try await receiveWebSocketJSON(from: webSocketTask)
+            guard ready["result"] as? String == "GiveStartProvisioningData" else {
+                throw AnisetteError.invalidAnisetteData
             }
+            sessionManager.prepare(webSocketTask)
         } catch {
-            webSocketTask.cancel(with: .normalClosure, reason: nil)
+            webSocketTask.cancel(with: .goingAway, reason: nil)
             throw error
         }
     }
@@ -240,7 +222,7 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
         ptm: [UInt8],
         tk: [UInt8]
     ) async throws -> Data {
-        guard let webSocketTask = Self.sessionManager.retrieve(for: session) else {
+        guard let webSocketTask = sessionManager.retrieve(for: session) else {
             throw AnisetteError.badServerResponse(statusCode: -1, payload: "Active WebSocket session not found for id \(session)")
         }
         defer {
@@ -263,6 +245,7 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
                       let adiPbData = Data(base64Encoded: adiPbStr), !adiPbData.isEmpty else {
                     throw AnisetteError.badServerResponse(statusCode: -1, payload: "Missing/invalid adi_pb in ProvisioningSuccess")
                 }
+                try persist?(adiPbData)
                 return adiPbData
 
             default:
@@ -281,7 +264,16 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
     }
 
     private func receiveWebSocketJSON(from webSocketTask: URLSessionWebSocketTask) async throws -> [String: Any] {
-        let msg = try await webSocketTask.receive()
+        let timeout = Task {
+            try await Task.sleep(nanoseconds: 15_000_000_000)
+            webSocketTask.cancel(with: .goingAway, reason: nil)
+        }
+        defer { timeout.cancel() }
+        let msg = try await withTaskCancellationHandler {
+            try await webSocketTask.receive()
+        } onCancel: {
+            webSocketTask.cancel(with: .goingAway, reason: nil)
+        }
         let str: String
         switch msg {
         case .string(let s):

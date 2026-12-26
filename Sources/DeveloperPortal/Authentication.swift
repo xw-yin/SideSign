@@ -93,8 +93,11 @@ public extension DeveloperPortal {
                 initParameters["cpd"] = clientDictionary
 
                 initResponse = try await sendAuthenticationRequest(parameters: initParameters, anisetteData: currentAnisetteData)
+                if let retry = initResponse["Status"] as? [String: any Sendable], retry["hsc"] as? Int == 434 {
+                    throw AnisetteError.invalidAnisetteData
+                }
             } else {
-                debugLog("[SideSign] Received hsc 434 but missing X-Apple-I-MD-DATA payload")
+                throw AnisetteError.invalidAnisetteData
             }
         }
 
