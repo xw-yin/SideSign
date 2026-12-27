@@ -33,6 +33,7 @@ public extension DeveloperPortal {
             "pbe": false,
             "prkgen": true,
             "svct": customHeaders.grandSlam.service,
+            "capp": "Xcode",
             "loc": currentAnisetteData.locale,
             "X-Apple-Locale": currentAnisetteData.locale,
             "X-Apple-I-MD": currentAnisetteData.oneTimePassword,
@@ -360,6 +361,8 @@ public extension DeveloperPortal {
 
         let userAgent = anisetteData.userAgent.isEmpty ? h.grandSlam.userAgent : anisetteData.userAgent
         let headers: [String: String] = [
+            "X-Apple-Client-App-Name": "Xcode",
+            "X-Apple-I-Client-Bundle-Id": "com.apple.dt.Xcode",
             "Content-Type": "text/x-xml-plist",
             "X-MMe-Client-Info": anisetteData.clientInfo,
             // GrandSlam expects the provisioning serial at the HTTP layer too.
@@ -952,6 +955,8 @@ public extension DeveloperPortal {
         let a = context.anisetteData
         let h = customHeaders
         let headers: [String: String] = [
+            "X-Apple-Client-App-Name": "Xcode",
+            "X-Apple-I-Client-Bundle-Id": "com.apple.dt.Xcode",
             "Accept": "application/x-buddyml",
             "Accept-Language": "en-us",
             "Content-Type": "application/x-plist",
